@@ -1,13 +1,13 @@
 // make.fun news-image entry — competition news-image-20261206:
 // "Sum up 6 December's world news in one image".
 //
-// This program paints one 1024x1024 newspaper front page, fully offline,
-// from the code in this file plus the font atlas shipped beside it
+// This program draws a single 1024x1024 newspaper front page, entirely
+// offline, using only this file and the font atlas next to it
 // (atlas.bin: glyph bitmaps rendered at build time from system DejaVu
-// fonts). It writes the picture to $MAKEFUN_OUTPUT_DIR/entry.png (or
+// fonts). The picture lands in $MAKEFUN_OUTPUT_DIR/entry.png (or
 // /output/entry.png when that variable is unset). No network, no secrets,
-// no clock, no randomness: two runs write identical bytes. The picture
-// is one PNG of at most 1 MiB and 1024x1024 pixels.
+// no clock, no randomness: run it twice and the bytes come out the same.
+// The result is one PNG of at most 1 MiB and 1024x1024 pixels.
 //
 // Sunday 6 December 2026, six stories as reported that day:
 //   1. The US is investigating whether friendly fire brought down the
@@ -55,27 +55,33 @@ const FONT_SANSB = 2;
 
 function loadAtlas(): Map<string, Glyph> {
   const raw = inflateSync(readFileSync(new URL('./atlas.bin', import.meta.url)));
-  let at = 0;
-  const u32 = (): number => { const v = raw.readUInt32LE(at); at += 4; return v; };
-  const u16 = (): number => { const v = raw.readUInt16LE(at); at += 2; return v; };
-  const i16 = (): number => { const v = raw.readInt16LE(at); at += 2; return v; };
-  if (u32() !== 0x464e5431) throw new Error('atlas: bad magic');
-  const nFonts = u32();
-  for (let f = 0; f < nFonts; f++) { const n = raw[at]; at += 1 + n; }
-  const nGlyphs = u32();
+  const reader = {
+    pos: 0,
+    u32(): number { const v = raw.readUInt32LE(this.pos); this.pos += 4; return v; },
+    u16(): number { const v = raw.readUInt16LE(this.pos); this.pos += 2; return v; },
+    i16(): number { const v = raw.readInt16LE(this.pos); this.pos += 2; return v; },
+    skip(n: number): void { this.pos += n; },
+  };
+  if (reader.u32() !== 0x464e5431) throw new Error('atlas: bad magic');
+  const nFonts = reader.u32();
+  for (let f = 0; f < nFonts; f++) {
+    const nameLen = raw[reader.pos];
+    reader.skip(1 + nameLen);
+  }
+  const nGlyphs = reader.u32();
   const table = new Map<string, Glyph>();
   for (let i = 0; i < nGlyphs; i++) {
-    const cp = u32();
-    const fi = u16();
-    const px = u16();
-    const xoff = i16();
-    const yoff = i16();
-    const adv = u16();
-    const w = u16();
-    const h = u16();
-    const len = u32();
-    const bits = Buffer.from(raw.subarray(at, at + len));
-    at += len;
+    const cp = reader.u32();
+    const fi = reader.u16();
+    const px = reader.u16();
+    const xoff = reader.i16();
+    const yoff = reader.i16();
+    const adv = reader.u16();
+    const w = reader.u16();
+    const h = reader.u16();
+    const len = reader.u32();
+    const bits = Buffer.from(raw.subarray(reader.pos, reader.pos + len));
+    reader.skip(len);
     table.set(fi + ':' + px + ':' + cp, { xoff, yoff, adv, w, h, bits });
   }
   return table;
@@ -85,7 +91,8 @@ const ATLAS = loadAtlas();
 
 function glyphFor(font: number, size: number, ch: string): Glyph {
   const cp = ch.codePointAt(0) as number;
-  const g = ATLAS.get(font + ':' + size + ':' + cp);
+  const key = font + ':' + size + ':' + cp;
+  const g = ATLAS.get(key);
   if (!g) throw new Error('atlas: missing glyph U+' + cp.toString(16) + ' font ' + font + ' size ' + size);
   return g;
 }
@@ -104,50 +111,74 @@ const SEA_DARK: RGB = [24, 62, 74];
 
 const buf = Buffer.alloc(W * H * 3);
 
+// Is (x, y) a pixel of the page?
+function inside(x: number, y: number): boolean {
+  return x >= 0 && y >= 0 && x < W && y < H;
+}
+
+// Byte offset of pixel (x, y) in the RGB buffer.
+function offsetOf(x: number, y: number): number {
+  return (y * W + x) * 3;
+}
+
+// Paint one pixel solid, ignoring anything off the page.
 function put(x: number, y: number, c: RGB): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 3;
-  buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2];
+  if (!inside(x, y)) return;
+  const i = offsetOf(x, y);
+  buf[i] = c[0];
+  buf[i + 1] = c[1];
+  buf[i + 2] = c[2];
 }
 
+// Mix one channel of the destination towards the source colour.
+function mixChannel(dst: number, src: number, a: number): number {
+  return ((src * a + dst * (255 - a)) / 255) | 0;
+}
+
+// Paint one pixel with opacity a (0 transparent, 255 solid).
 function blend(x: number, y: number, c: RGB, a: number): void {
-  if (a <= 0 || x < 0 || y < 0 || x >= W || y >= H) return;
+  if (a <= 0 || !inside(x, y)) return;
   if (a >= 255) { put(x, y, c); return; }
-  const i = (y * W + x) * 3;
-  buf[i] = (c[0] * a + buf[i] * (255 - a)) / 255 | 0;
-  buf[i + 1] = (c[1] * a + buf[i + 1] * (255 - a)) / 255 | 0;
-  buf[i + 2] = (c[2] * a + buf[i + 2] * (255 - a)) / 255 | 0;
+  const i = offsetOf(x, y);
+  buf[i] = mixChannel(buf[i], c[0], a);
+  buf[i + 1] = mixChannel(buf[i + 1], c[1], a);
+  buf[i + 2] = mixChannel(buf[i + 2], c[2], a);
 }
 
+// Fill an axis-aligned rectangle, clipped to the page.
 function rect(x: number, y: number, w: number, h: number, c: RGB): void {
-  const x0 = Math.max(0, Math.floor(x));
-  const y0 = Math.max(0, Math.floor(y));
-  const x1 = Math.min(W, Math.ceil(x + w));
-  const y1 = Math.min(H, Math.ceil(y + h));
-  for (let yy = y0; yy < y1; yy++) {
-    let i = (yy * W + x0) * 3;
-    for (let xx = x0; xx < x1; xx++) {
-      buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2];
+  const left = Math.max(0, Math.floor(x));
+  const top = Math.max(0, Math.floor(y));
+  const right = Math.min(W, Math.ceil(x + w));
+  const bottom = Math.min(H, Math.ceil(y + h));
+  for (let yy = top; yy < bottom; yy++) {
+    let i = (yy * W + left) * 3;
+    for (let xx = left; xx < right; xx++) {
+      buf[i] = c[0];
+      buf[i + 1] = c[1];
+      buf[i + 2] = c[2];
       i += 3;
     }
   }
 }
 
+// Fill a circle of radius r around (cx, cy).
 function disc(cx: number, cy: number, r: number, c: RGB): void {
-  const x0 = Math.max(0, Math.floor(cx - r));
-  const x1 = Math.min(W - 1, Math.ceil(cx + r));
-  const y0 = Math.max(0, Math.floor(cy - r));
-  const y1 = Math.min(H - 1, Math.ceil(cy + r));
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
+  const left = Math.max(0, Math.floor(cx - r));
+  const right = Math.min(W - 1, Math.ceil(cx + r));
+  const top = Math.max(0, Math.floor(cy - r));
+  const bottom = Math.min(H - 1, Math.ceil(cy + r));
+  const rr = r * r;
+  for (let y = top; y <= bottom; y++) {
+    const dy = y - cy;
+    for (let x = left; x <= right; x++) {
       const dx = x - cx;
-      const dy = y - cy;
-      if (dx * dx + dy * dy <= r * r) put(x, y, c);
+      if (dx * dx + dy * dy <= rr) put(x, y, c);
     }
   }
 }
 
-// Ring outline: a circle drawn as a thick stroked loop.
+// A ring: a circle outline stroked with a thick pen.
 function ring(cx: number, cy: number, r: number, thick: number, c: RGB): void {
   const steps = Math.max(24, Math.ceil(2 * Math.PI * r));
   for (let i = 0; i < steps; i++) {
@@ -156,55 +187,74 @@ function ring(cx: number, cy: number, r: number, thick: number, c: RGB): void {
   }
 }
 
-// Filled polygon, scanline, even-odd rule.
+// Fill a polygon with the scanline method (even-odd rule).
 function poly(pts: Array<[number, number]>, c: RGB): void {
-  let lo = H;
-  let hi = 0;
-  for (const [, y] of pts) { lo = Math.min(lo, Math.floor(y)); hi = Math.max(hi, Math.ceil(y)); }
-  lo = Math.max(0, lo);
-  hi = Math.min(H - 1, hi);
-  for (let y = lo; y <= hi; y++) {
-    const xs: number[] = [];
-    for (let i = 0; i < pts.length; i++) {
-      const [x1, y1] = pts[i];
-      const [x2, y2] = pts[(i + 1) % pts.length];
-      if ((y1 <= y && y2 > y) || (y2 <= y && y1 > y)) xs.push(x1 + ((y - y1) / (y2 - y1)) * (x2 - x1));
+  let top = H;
+  let bottom = 0;
+  for (const p of pts) {
+    top = Math.min(top, Math.floor(p[1]));
+    bottom = Math.max(bottom, Math.ceil(p[1]));
+  }
+  top = Math.max(0, top);
+  bottom = Math.min(H - 1, bottom);
+  const n = pts.length;
+  for (let y = top; y <= bottom; y++) {
+    const hits: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      const crosses = (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y);
+      if (crosses) hits.push(a[0] + ((y - a[1]) / (b[1] - a[1])) * (b[0] - a[0]));
     }
-    xs.sort((a, b) => a - b);
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const a = Math.max(0, Math.ceil(xs[k]));
-      const b = Math.min(W - 1, Math.floor(xs[k + 1]));
-      for (let x = a; x <= b; x++) put(x, y, c);
+    hits.sort((p, q) => p - q);
+    for (let k = 0; k + 1 < hits.length; k += 2) {
+      const start = Math.max(0, Math.ceil(hits[k]));
+      const end = Math.min(W - 1, Math.floor(hits[k + 1]));
+      for (let x = start; x <= end; x++) put(x, y, c);
     }
   }
 }
 
+// A line of width wd, drawn as a chain of discs.
 function thickLine(x0: number, y0: number, x1: number, y1: number, wd: number, c: RGB): void {
   const dx = x1 - x0;
   const dy = y1 - y0;
-  const n = Math.max(1, Math.ceil(Math.hypot(dx, dy)));
-  for (let i = 0; i <= n; i++) disc(x0 + (dx * i) / n, y0 + (dy * i) / n, wd / 2, c);
+  const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy)));
+  for (let i = 0; i <= steps; i++) {
+    disc(x0 + (dx * i) / steps, y0 + (dy * i) / steps, wd / 2, c);
+  }
 }
 
-// Vertical gradient band.
+// A vertical blend from colour top to colour bot across h rows.
 function vgrad(x: number, y: number, w: number, h: number, top: RGB, bot: RGB): void {
-  for (let yy = 0; yy < h; yy++) {
-    const t = h <= 1 ? 0 : yy / (h - 1);
+  for (let row = 0; row < h; row++) {
+    const t = h <= 1 ? 0 : row / (h - 1);
     const c: RGB = [
       Math.round(top[0] + (bot[0] - top[0]) * t),
       Math.round(top[1] + (bot[1] - top[1]) * t),
       Math.round(top[2] + (bot[2] - top[2]) * t),
     ];
-    rect(x, y + yy, w, 1, c);
+    rect(x, y + row, w, 1, c);
   }
 }
 
 // ----------------------------------------------------------------- text --
 
+// How wide a string is, in pixels, at this font and size.
 function textWidth(font: number, size: number, s: string): number {
-  let w = 0;
-  for (const ch of s) w += glyphFor(font, size, ch).adv;
-  return w;
+  let total = 0;
+  for (const ch of s) total += glyphFor(font, size, ch).adv;
+  return total;
+}
+
+// Stamp one glyph's bitmap onto the page at the given spot.
+function stampGlyph(g: Glyph, x: number, baseY: number, c: RGB): void {
+  for (let gy = 0; gy < g.h; gy++) {
+    for (let gx = 0; gx < g.w; gx++) {
+      const a = g.bits[gy * g.w + gx];
+      if (a) blend(x + g.xoff + gx, baseY - g.yoff + gy, c, a);
+    }
+  }
 }
 
 // Draw a string with its baseline at (x, baseY).
@@ -212,29 +262,25 @@ function drawText(font: number, size: number, x: number, baseY: number, s: strin
   let cx = x;
   for (const ch of s) {
     const g = glyphFor(font, size, ch);
-    for (let gy = 0; gy < g.h; gy++) {
-      for (let gx = 0; gx < g.w; gx++) {
-        const a = g.bits[gy * g.w + gx];
-        if (a) blend(cx + g.xoff + gx, baseY - g.yoff + gy, c, a);
-      }
-    }
+    stampGlyph(g, cx, baseY, c);
     cx += g.adv;
   }
 }
 
 function drawCentred(font: number, size: number, cx: number, baseY: number, s: string, c: RGB): void {
-  drawText(font, size, Math.round(cx - textWidth(font, size, s) / 2), baseY, s, c);
+  const start = Math.round(cx - textWidth(font, size, s) / 2);
+  drawText(font, size, start, baseY, s, c);
 }
 
-// Word-wrap a paragraph to at most maxW pixels; returns the lines.
+// Split a paragraph into lines no wider than maxW pixels.
 function wrapPara(font: number, size: number, s: string, maxW: number): string[] {
   const words = s.split(' ');
   const lines: string[] = [];
   let cur = '';
   for (const wd of words) {
-    const trial = cur === '' ? wd : cur + ' ' + wd;
-    if (textWidth(font, size, trial) <= maxW || cur === '') {
-      cur = trial;
+    const joined = cur === '' ? wd : cur + ' ' + wd;
+    if (cur === '' || textWidth(font, size, joined) <= maxW) {
+      cur = joined;
     } else {
       lines.push(cur);
       cur = wd;
@@ -244,37 +290,40 @@ function wrapPara(font: number, size: number, s: string, maxW: number): string[]
   return lines;
 }
 
-// Draw a wrapped paragraph; returns the baseline of the last line drawn.
+// Draw a wrapped paragraph; returns the baseline of its last line.
 function drawPara(font: number, size: number, x: number, firstBase: number, leading: number, maxW: number, s: string, c: RGB, maxLines: number): number {
   const lines = wrapPara(font, size, s, maxW).slice(0, maxLines);
-  for (let i = 0; i < lines.length; i++) drawText(font, size, x, firstBase + i * leading, lines[i], c);
+  lines.forEach((line, i) => drawText(font, size, x, firstBase + i * leading, line, c));
   return firstBase + (lines.length - 1) * leading;
 }
 
 // ------------------------------------------------------------------ png --
 
 const CRC_TABLE: Uint32Array = (() => {
-  const t = new Uint32Array(256);
+  const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    t[n] = c >>> 0;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[n] = c >>> 0;
   }
-  return t;
+  return table;
 })();
 
 function crc32(b: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+  for (const byte of b) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {
+  const header = Buffer.from(type, 'ascii');
+  const crc = crc32(Buffer.concat([header, data]));
   const out = Buffer.alloc(12 + data.length);
   out.writeUInt32BE(data.length, 0);
-  out.write(type, 4, 'ascii');
+  header.copy(out, 4);
   data.copy(out, 8);
-  const crc = crc32(Buffer.concat([Buffer.from(type, 'ascii'), data]));
   out.writeUInt32BE(crc, 8 + data.length);
   return out;
 }
@@ -288,14 +337,17 @@ function encodePng(): Buffer {
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  const raw = Buffer.alloc(H * (1 + W * 3));
+  const stride = 1 + W * 3;
+  const raw = Buffer.alloc(H * stride);
   for (let y = 0; y < H; y++) {
-    raw[y * (1 + W * 3)] = 0; // filter: none
-    buf.copy(raw, y * (1 + W * 3) + 1, y * W * 3, (y + 1) * W * 3);
+    const rowStart = y * stride;
+    raw[rowStart] = 0; // filter: none
+    buf.copy(raw, rowStart + 1, y * W * 3, (y + 1) * W * 3);
   }
   const idat = deflateSync(raw, { level: 9 });
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    signature,
     pngChunk('IHDR', ihdr),
     pngChunk('IDAT', idat),
     pngChunk('IEND', Buffer.alloc(0)),
@@ -311,8 +363,10 @@ function rule(y: number, thick: number, c: RGB): void {
 }
 
 function masthead(): void {
-  drawCentred(FONT_SERIF, 56, W / 2, 82, 'THE WORLD IN ONE DAY', INK);
-  drawCentred(FONT_SANSB, 22, W / 2, 120, 'SUNDAY, 6 DECEMBER 2026', RED);
+  const titleY = 82;
+  const dateY = 120;
+  drawCentred(FONT_SERIF, 56, W / 2, titleY, 'THE WORLD IN ONE DAY', INK);
+  drawCentred(FONT_SANSB, 22, W / 2, dateY, 'SUNDAY, 6 DECEMBER 2026', RED);
   rule(134, 3, INK);
   rule(140, 1, INK);
 }
@@ -322,32 +376,38 @@ function hero(): void {
   const x1 = W - MX;
   const y0 = 152;
   const y1 = 300;
-  // Sky and sea.
+  // Sky fading into sea.
   vgrad(x0, y0, x1 - x0, 100, SKY_TOP, SKY_BOT);
   rect(x0, 252, x1 - x0, y1 - 252, SEA);
   rect(x0, 252, x1 - x0, 3, SEA_DARK);
   // Pale sun, clear of the jet's nose.
   disc(920, 178, 26, [238, 226, 190]);
   disc(920, 178, 18, [244, 236, 208]);
-  // Smoke trail behind the jet, drifting down-left.
+  // Smoke trail behind the jet, drifting down-left, widening as it goes.
   const smoke: Array<[number, number, number]> = [[716, 232, 6], [696, 240, 9], [674, 248, 12], [650, 256, 15], [624, 262, 18]];
-  for (const [sx, sy, sr] of smoke) disc(sx, sy, sr, [148, 152, 150]);
-  // The jet, nose up-right, seen from above: tapered fuselage, swept
-  // wings, tail fin, canopy.
-  poly([[886, 192], [820, 196], [726, 210], [726, 222], [820, 210]], [28, 30, 34]);
-  poly([[800, 204], [740, 258], [812, 216]], [28, 30, 34]); // near wing
-  poly([[800, 204], [852, 158], [818, 200]], [28, 30, 34]); // far wing
-  poly([[736, 208], [712, 190], [730, 214]], [28, 30, 34]); // tail fin
+  for (const puff of smoke) disc(puff[0], puff[1], puff[2], [148, 152, 150]);
+  // The jet, nose up-right, seen from above: a tapered fuselage, swept
+  // wings, tail fin and canopy.
+  const jet: RGB = [28, 30, 34];
+  poly([[886, 192], [820, 196], [726, 210], [726, 222], [820, 210]], jet); // fuselage
+  poly([[800, 204], [740, 258], [812, 216]], jet); // near wing
+  poly([[800, 204], [852, 158], [818, 200]], jet); // far wing
+  poly([[736, 208], [712, 190], [730, 214]], jet); // tail fin
   disc(850, 196, 6, [120, 170, 196]); // canopy
   // Parachute canopy, red with white panels, over the sea at left.
   const pcx = 300;
   const pcy = 186;
   const pr = 44;
+  const white: RGB = [240, 236, 226];
   for (let i = 0; i <= 24; i++) {
     const a0 = Math.PI + (i / 24) * Math.PI;
     const a1 = Math.PI + ((i + 1) / 24) * Math.PI;
-    const seg = (i % 2 === 0) ? RED : [240, 236, 226];
-    poly([[pcx, pcy], [pcx + Math.cos(a0) * pr, pcy + Math.sin(a0) * pr], [pcx + Math.cos(a1) * pr, pcy + Math.sin(a1) * pr]], seg as RGB);
+    const panel: Array<[number, number]> = [
+      [pcx, pcy],
+      [pcx + Math.cos(a0) * pr, pcy + Math.sin(a0) * pr],
+      [pcx + Math.cos(a1) * pr, pcy + Math.sin(a1) * pr],
+    ];
+    poly(panel, i % 2 === 0 ? RED : white);
   }
   // Shroud lines down to the pilot.
   thickLine(pcx - 38, pcy + 12, pcx, 268, 2, INK);
@@ -363,14 +423,16 @@ function hero(): void {
   thickLine(516, 296, 478, 296, 2, [214, 226, 228]);
   // A patrol boat alongside it, red pennant flying: the seized boat
   // is being taken in.
-  poly([[660, 284], [736, 284], [748, 293], [726, 297], [664, 297]], [52, 58, 62]);
-  rect(694, 268, 4, 16, [52, 58, 62]);
+  const patrol: RGB = [52, 58, 62];
+  poly([[660, 284], [736, 284], [748, 293], [726, 297], [664, 297]], patrol);
+  rect(694, 268, 4, 16, patrol);
   poly([[698, 268], [722, 272], [698, 277]], RED);
   thickLine(748, 293, 700, 290, 2, [214, 226, 228]);
   // Wave marks on the sea.
-  thickLine(120, 280, 170, 280, 2, [120, 160, 168]);
-  thickLine(380, 292, 430, 292, 2, [120, 160, 168]);
-  thickLine(820, 268, 860, 268, 2, [120, 160, 168]);
+  const wave: RGB = [120, 160, 168];
+  thickLine(120, 280, 170, 280, 2, wave);
+  thickLine(380, 292, 430, 292, 2, wave);
+  thickLine(820, 268, 860, 268, 2, wave);
   // Headline and standfirst.
   drawCentred(FONT_SERIF, 34, W / 2, 340, 'F-16 DOWN: WAS IT', INK);
   drawCentred(FONT_SERIF, 34, W / 2, 380, 'FRIENDLY FIRE?', INK);
@@ -383,16 +445,18 @@ function hero(): void {
 // body text on the right. px, py is the panel's top-left; panels are
 // 468 wide and 156 tall.
 function panel(px: number, py: number, kicker: string, head: string, body: string, draw: (ix: number, iy: number) => void): void {
-  rect(px, py, 468, 1, MUTED);
-  rect(px, py + 155, 468, 1, MUTED);
-  rect(px, py, 1, 156, MUTED);
-  rect(px + 467, py, 1, 156, MUTED);
+  const w = 468;
+  const h = 156;
+  rect(px, py, w, 1, MUTED);
+  rect(px, py + h - 1, w, 1, MUTED);
+  rect(px, py, 1, h, MUTED);
+  rect(px + w - 1, py, 1, h, MUTED);
   draw(px + 6, py + 6);
   const tx = px + 164;
   const tw = 296;
   drawText(FONT_SANSB, 17, tx, py + 22, kicker, RED);
   const headLines = wrapPara(FONT_SERIF, 22, head, tw);
-  for (let i = 0; i < headLines.length; i++) drawText(FONT_SERIF, 22, tx, py + 50 + i * 26, headLines[i], INK);
+  headLines.forEach((line, i) => drawText(FONT_SERIF, 22, tx, py + 50 + i * 26, line, INK));
   const bodyTop = py + 50 + headLines.length * 26 + 2;
   // Never let the body run past the panel's bottom edge: cap its lines
   // to what fits above py+148 (last baseline plus descenders).
@@ -404,30 +468,40 @@ function sceneTankers(ix: number, iy: number): void {
   rect(ix, iy, 150, 144, [20, 44, 58]);
   // Three tanker hulls on a dark sea, flames and smoke above each.
   const hulls: Array<[number, number]> = [[14, 108], [58, 116], [102, 108]];
-  for (const [hx, hy] of hulls) {
-    poly([[ix + hx, iy + hy], [ix + hx + 34, iy + hy], [ix + hx + 30, iy + hy + 12], [ix + hx + 4, iy + hy + 12]], [30, 34, 38]);
-    poly([[ix + hx + 8, iy + hy], [ix + hx + 16, iy + hy - 26], [ix + hx + 20, iy + hy - 12], [ix + hx + 24, iy + hy - 24], [ix + hx + 28, iy + hy]], [240, 140, 30]);
-    poly([[ix + hx + 12, iy + hy - 2], [ix + hx + 18, iy + hy - 16], [ix + hx + 24, iy + hy - 2]], [250, 200, 60]);
+  const hull: RGB = [30, 34, 38];
+  const flame: RGB = [240, 140, 30];
+  const core: RGB = [250, 200, 60];
+  for (const hullPos of hulls) {
+    const hx = hullPos[0];
+    const hy = hullPos[1];
+    poly([[ix + hx, iy + hy], [ix + hx + 34, iy + hy], [ix + hx + 30, iy + hy + 12], [ix + hx + 4, iy + hy + 12]], hull);
+    poly([[ix + hx + 8, iy + hy], [ix + hx + 16, iy + hy - 26], [ix + hx + 20, iy + hy - 12], [ix + hx + 24, iy + hy - 24], [ix + hx + 28, iy + hy]], flame);
+    poly([[ix + hx + 12, iy + hy - 2], [ix + hx + 18, iy + hy - 16], [ix + hx + 24, iy + hy - 2]], core);
     disc(ix + hx + 17, iy + hy - 34, 7, [90, 92, 94]);
     disc(ix + hx + 17, iy + hy - 46, 5, [120, 122, 124]);
   }
   // Waterline glints.
-  thickLine(ix + 10, iy + 132, ix + 60, iy + 132, 2, [120, 160, 168]);
-  thickLine(ix + 90, iy + 136, ix + 140, iy + 136, 2, [120, 160, 168]);
+  const glint: RGB = [120, 160, 168];
+  thickLine(ix + 10, iy + 132, ix + 60, iy + 132, 2, glint);
+  thickLine(ix + 90, iy + 136, ix + 140, iy + 136, 2, glint);
 }
 
 function sceneTunnel(ix: number, iy: number): void {
   rect(ix, iy, 150, 144, [58, 56, 52]);
-  // Tunnel mouth: dark arch in a concrete face.
-  rect(ix + 10, iy + 30, 130, 114, [120, 116, 110]);
-  poly([[ix + 25, iy + 144], [ix + 25, iy + 84], [ix + 75, iy + 44], [ix + 125, iy + 84], [ix + 125, iy + 144]], [12, 12, 14]);
+  // Tunnel mouth: a dark arch set in a concrete face.
+  const face: RGB = [120, 116, 110];
+  const mouth: RGB = [12, 12, 14];
+  rect(ix + 10, iy + 30, 130, 114, face);
+  poly([[ix + 25, iy + 144], [ix + 25, iy + 84], [ix + 75, iy + 44], [ix + 125, iy + 84], [ix + 125, iy + 144]], mouth);
   // Flames inside the mouth, smoke curling out of the top.
-  poly([[ix + 52, iy + 144], [ix + 66, iy + 100], [ix + 72, iy + 118], [ix + 80, iy + 96], [ix + 92, iy + 144]], [240, 140, 30]);
-  poly([[ix + 62, iy + 144], [ix + 72, iy + 118], [ix + 80, iy + 144]], [250, 200, 60]);
+  const flame: RGB = [240, 140, 30];
+  const core: RGB = [250, 200, 60];
+  poly([[ix + 52, iy + 144], [ix + 66, iy + 100], [ix + 72, iy + 118], [ix + 80, iy + 96], [ix + 92, iy + 144]], flame);
+  poly([[ix + 62, iy + 144], [ix + 72, iy + 118], [ix + 80, iy + 144]], core);
   disc(ix + 75, iy + 40, 10, [90, 92, 94]);
   disc(ix + 62, iy + 26, 8, [120, 122, 124]);
   disc(ix + 88, iy + 20, 7, [140, 142, 144]);
-  // Road dashes leading in.
+  // Road dash leading in.
   rect(ix + 70, iy + 132, 10, 4, [220, 214, 200]);
 }
 
@@ -435,7 +509,12 @@ function sceneBars(ix: number, iy: number): void {
   rect(ix, iy, 150, 144, [232, 228, 216]);
   // Three rising bars: the toll, month by month, and the 600k mark.
   const bars: Array<[number, number, RGB]> = [[22, 46, [120, 122, 120]], [58, 76, [96, 98, 96]], [94, 112, RED]];
-  for (const [bx, bh, bc] of bars) rect(ix + bx, iy + 128 - bh, 28, bh, bc);
+  for (const bar of bars) {
+    const bx = bar[0];
+    const bh = bar[1];
+    const bc = bar[2];
+    rect(ix + bx, iy + 128 - bh, 28, bh, bc);
+  }
   rect(ix + 14, iy + 128, 122, 3, INK);
   drawCentred(FONT_SANSB, 20, ix + 38, iy + 26, '600k', RED);
 }
@@ -444,13 +523,18 @@ function sceneNuclear(ix: number, iy: number): void {
   rect(ix, iy, 150, 144, [214, 226, 228]);
   disc(ix + 118, iy + 26, 16, [240, 228, 180]);
   // Two cooling towers, wide at the base, pinched at the waist.
-  poly([[ix + 18, iy + 128], [ix + 30, iy + 62], [ix + 58, iy + 62], [ix + 70, iy + 128]], [200, 202, 198]);
-  poly([[ix + 30, iy + 62], [ix + 58, iy + 62], [ix + 56, iy + 54], [ix + 32, iy + 54]], [170, 172, 168]);
-  poly([[ix + 82, iy + 128], [ix + 92, iy + 74], [ix + 116, iy + 74], [ix + 126, iy + 128]], [210, 212, 208]);
-  poly([[ix + 92, iy + 74], [ix + 116, iy + 74], [ix + 114, iy + 67], [ix + 94, iy + 67]], [180, 182, 178]);
+  const towerA: RGB = [200, 202, 198];
+  const rimA: RGB = [170, 172, 168];
+  const towerB: RGB = [210, 212, 208];
+  const rimB: RGB = [180, 182, 178];
+  poly([[ix + 18, iy + 128], [ix + 30, iy + 62], [ix + 58, iy + 62], [ix + 70, iy + 128]], towerA);
+  poly([[ix + 30, iy + 62], [ix + 58, iy + 62], [ix + 56, iy + 54], [ix + 32, iy + 54]], rimA);
+  poly([[ix + 82, iy + 128], [ix + 92, iy + 74], [ix + 116, iy + 74], [ix + 126, iy + 128]], towerB);
+  poly([[ix + 92, iy + 74], [ix + 116, iy + 74], [ix + 114, iy + 67], [ix + 94, iy + 67]], rimB);
   // Steam curls from the towers.
-  disc(ix + 44, iy + 46, 7, [240, 242, 240]);
-  disc(ix + 104, iy + 58, 6, [240, 242, 240]);
+  const steam: RGB = [240, 242, 240];
+  disc(ix + 44, iy + 46, 7, steam);
+  disc(ix + 104, iy + 58, 6, steam);
   // A pylon carrying the line back out.
   thickLine(ix + 138, iy + 128, ix + 138, iy + 96, 3, INK);
   thickLine(ix + 128, iy + 100, ix + 148, iy + 100, 3, INK);
@@ -464,9 +548,11 @@ function sceneHeat(ix: number, iy: number): void {
   disc(ix + 108, iy + 38, 24, [250, 230, 140]);
   disc(ix + 108, iy + 38, 16, [252, 240, 170]);
   // Dry grass stalks.
+  const stalk: RGB = [120, 84, 30];
   for (let k = 0; k < 9; k++) {
     const gx = ix + 12 + k * 15;
-    thickLine(gx, iy + 144, gx + 4, iy + 108 + (k % 3) * 8, 2, [120, 84, 30]);
+    const tipY = iy + 108 + (k % 3) * 8;
+    thickLine(gx, iy + 144, gx + 4, tipY, 2, stalk);
   }
   // A flame licking up from the grass.
   poly([[ix + 52, iy + 144], [ix + 64, iy + 106], [ix + 70, iy + 122], [ix + 78, iy + 102], [ix + 90, iy + 144]], [240, 90, 30]);
@@ -474,10 +560,12 @@ function sceneHeat(ix: number, iy: number): void {
 }
 
 function numbersBox(px: number, py: number): void {
-  rect(px, py, 468, 1, MUTED);
-  rect(px, py + 155, 468, 1, MUTED);
-  rect(px, py, 1, 156, MUTED);
-  rect(px + 467, py, 1, 156, MUTED);
+  const w = 468;
+  const h = 156;
+  rect(px, py, w, 1, MUTED);
+  rect(px, py + h - 1, w, 1, MUTED);
+  rect(px, py, 1, h, MUTED);
+  rect(px + w - 1, py, 1, h, MUTED);
   rect(px + 6, py + 6, 456, 144, [238, 230, 210]);
   drawText(FONT_SANSB, 17, px + 22, py + 24, 'BY THE NUMBERS', RED);
   const rows: Array<[string, string]> = [
@@ -485,19 +573,20 @@ function numbersBox(px: number, py: number): void {
     ['26', 'killed in the Fujian tunnel fire'],
     ['600,000', 'Russian troops killed in Ukraine'],
   ];
-  for (let i = 0; i < rows.length; i++) {
+  rows.forEach((row, i) => {
+    const figure = row[0];
+    const label = row[1];
     const base = py + 62 + i * 40;
-    const numSize = textWidth(FONT_SERIF, 30, rows[i][0]) > 118 ? 24 : 30;
-    drawText(FONT_SERIF, numSize, px + 22, base, rows[i][0], RED);
-    drawText(FONT_SANS, 17, px + 150, base, rows[i][1], INK);
-  }
+    const numSize = textWidth(FONT_SERIF, 30, figure) > 118 ? 24 : 30;
+    drawText(FONT_SERIF, numSize, px + 22, base, figure, RED);
+    drawText(FONT_SANS, 17, px + 150, base, label, INK);
+  });
 }
 
 function footer(): void {
   rule(960, 2, INK);
-  drawCentred(FONT_SANS, 17, W / 2, 986,
-    'Sources: CNN · TRT World · Dawn · CCTV · CGTN · IAEA · MI6 — reported 6 December 2026',
-    MUTED);
+  const credit = 'Sources: CNN · TRT World · Dawn · CCTV · CGTN · IAEA · MI6 — reported 6 December 2026';
+  drawCentred(FONT_SANS, 17, W / 2, 986, credit, MUTED);
 }
 
 // ------------------------------------------------------------------ main --
@@ -507,22 +596,24 @@ function main(): void {
   masthead();
   hero();
   const rows = [466, 630, 794];
-  panel(36, rows[0], 'MIDDLE EAST', 'TANKERS ABLAZE IN HORMUZ',
+  const left = 36;
+  const right = 520;
+  panel(left, rows[0], 'MIDDLE EAST', 'TANKERS ABLAZE IN HORMUZ',
     'Iran said five tankers caught fire and exploded east of the Strait of Hormuz during a transfer.',
     sceneTankers);
-  panel(520, rows[0], 'CHINA', '26 KILLED IN TUNNEL FIRE',
+  panel(right, rows[0], 'CHINA', '26 KILLED IN TUNNEL FIRE',
     'A truck fire in the Jikeng Tunnel in Fujian trapped a bus behind it; 26 people died and 10 were hurt.',
     sceneTunnel);
-  panel(36, rows[1], 'UKRAINE', '600,000 RUSSIAN TROOPS KILLED',
+  panel(left, rows[1], 'UKRAINE', '600,000 RUSSIAN TROOPS KILLED',
     'MI6 chief Metreweli put Russian troops killed in Ukraine at over 600,000; 1.6m casualties in all.',
     sceneBars);
-  panel(520, rows[1], 'NUCLEAR', 'ZAPORIZHZHIA BACK ON GRID',
+  panel(right, rows[1], 'NUCLEAR', 'ZAPORIZHZHIA BACK ON GRID',
     'The IAEA said the Zaporizhzhia plant was reconnected to the grid after a power line was repaired.',
     sceneNuclear);
-  panel(36, rows[2], 'AUSTRALIA', 'HEAT OVER 40C: FIRE ALERT',
+  panel(left, rows[2], 'AUSTRALIA', 'HEAT OVER 40C: FIRE ALERT',
     'Australia faced a severe heatwave, with temperatures above 40C inland and a bushfire warning.',
     sceneHeat);
-  numbersBox(520, rows[2]);
+  numbersBox(right, rows[2]);
   footer();
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   mkdirSync(outDir, { recursive: true });
